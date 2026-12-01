@@ -10,6 +10,7 @@ import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as destinations from "aws-cdk-lib/aws-logs-destinations";
 import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
+import * as cr from "aws-cdk-lib/custom-resources";
 import type { Construct } from "constructs";
 import { resolveVpc } from "./vpc.js";
 
@@ -532,6 +533,7 @@ export class OpenTagStack extends cdk.Stack {
         appName,
         environmentName,
         [agentLogGroup, runtimeLogGroup],
+        secretsKmsKey?.keyArn,
       );
     }
 
@@ -573,10 +575,22 @@ export class OpenTagStack extends cdk.Stack {
     appName: string,
     environmentName: string,
     logGroups: logs.ILogGroup[],
+    secretsKmsKeyArn: string | undefined,
   ): void {
+    // The Datadog template grants kms:Decrypt on "*" when KmsKeyList is
+    // empty, which reaches every customer key in the account. Scope it to the
+    // keys the forwarder reads with: the AWS-managed Secrets Manager key (the
+    // API key secret), the AWS-managed S3 key (its own bucket), and the
+    // secrets key when one is configured.
+    const kmsKeyArns: string[] = (["secretsmanager", "s3"] as const).map(
+      (service) => this.awsManagedKeyArn(service),
+    );
+    if (secretsKmsKeyArn) kmsKeyArns.push(secretsKmsKeyArn);
+
     const forwarderStack = new cdk.CfnStack(this, "DatadogForwarder", {
       parameters: {
         DdApiKeySecretArn: apiKeySecretArn,
+        KmsKeyList: cdk.Fn.join(",", kmsKeyArns),
         DdSite: site,
         DdTags: `service:${appName},application:${appName},env:${environmentName}`,
         FunctionName: `${appName}-${environmentName}-datadog-forwarder`,
@@ -610,6 +624,32 @@ export class OpenTagStack extends cdk.Stack {
     new cdk.CfnOutput(this, "DatadogForwarderArn", {
       value: forwarder.functionArn,
     });
+  }
+
+  /**
+   * The key ARN behind `alias/aws/<service>` in this stack's account and
+   * region. IAM matches kms:Decrypt against key ARNs, not alias ARNs, so the
+   * alias is resolved at deploy time. DescribeKey creates the AWS-managed key
+   * if the service has not used it yet.
+   */
+  private awsManagedKeyArn(service: "s3" | "secretsmanager"): string {
+    const lookup = new cr.AwsCustomResource(
+      this,
+      service === "s3" ? "AwsManagedKmsKeyS3" : "AwsManagedKmsKeySecretsManager",
+      {
+        installLatestAwsSdk: false,
+        onUpdate: {
+          action: "DescribeKey",
+          parameters: { KeyId: `alias/aws/${service}` },
+          physicalResourceId: cr.PhysicalResourceId.of(`alias/aws/${service}`),
+          service: "KMS",
+        },
+        policy: cr.AwsCustomResourcePolicy.fromSdkCalls({
+          resources: cr.AwsCustomResourcePolicy.ANY_RESOURCE,
+        }),
+      },
+    );
+    return lookup.getResponseField("KeyMetadata.Arn");
   }
 
   private containerImage(
