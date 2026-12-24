@@ -511,6 +511,40 @@ test("forwards both awslogs groups through the official Datadog Forwarder", () =
   );
 });
 
+test("scopes the forwarder's kms:Decrypt to its own keys, not every key", () => {
+  const template = Template.fromStack(stackWithContext());
+  const [forwarder] = Object.values(
+    template.findResources("AWS::CloudFormation::Stack"),
+  );
+  const parameters = forwarder?.Properties?.Parameters ?? {};
+
+  // An empty KmsKeyList makes the Datadog template grant kms:Decrypt on "*".
+  assert.ok(parameters.KmsKeyList, "KmsKeyList must be set");
+  const json = JSON.stringify(parameters.KmsKeyList);
+  assert.match(json, /AwsManagedKmsKeySecretsManager.*KeyMetadata\.Arn/);
+  assert.match(json, /AwsManagedKmsKeyS3.*KeyMetadata\.Arn/);
+  assert.doesNotMatch(json, /"\*"/);
+
+  // Each list entry is the key ARN behind the account's AWS-managed alias.
+  const lookups = JSON.stringify(template.findResources("Custom::AWS"));
+  assert.match(lookups, /DescribeKey/);
+  assert.match(lookups, /alias\/aws\/secretsmanager/);
+  assert.match(lookups, /alias\/aws\/s3/);
+});
+
+test("adds the secrets KMS key to the forwarder's key list when set", () => {
+  const keyArn =
+    "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555";
+  const template = Template.fromStack(
+    stackWithContext({ secretsKmsKeyArn: keyArn }),
+  );
+  const [forwarder] = Object.values(
+    template.findResources("AWS::CloudFormation::Stack"),
+  );
+
+  assert.match(JSON.stringify(forwarder?.Properties?.Parameters?.KmsKeyList), new RegExp(keyArn));
+});
+
 test("injects application secrets without plaintext values", () => {
   const template = Template.fromStack(stackWithContext());
   const json = JSON.stringify(template.toJSON());
